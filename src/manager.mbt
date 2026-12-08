@@ -10,6 +10,7 @@ pub struct Manager {
   dial : &Dialer
   emit : (Event) -> Unit
   rules : Map[String, RuleEntry]
+  conns : Map[String, ServerConn]
 }
 
 ///|
@@ -27,7 +28,27 @@ pub struct RuleEntry {
 /// engine event (pass a no-op to ignore).
 pub fn Manager::new(dial : &Dialer, emit : (Event) -> Unit) -> Manager {
   let rules : Map[String, RuleEntry] = Map([], capacity=16)
-  { dial, emit, rules, }
+  let conns : Map[String, ServerConn] = Map([], capacity=4)
+  { dial, emit, rules, conns, }
+}
+
+///|
+/// Returns the shared connection for `server`, creating it on first use.
+pub fn Manager::ensure_conn(self : Manager, server : Server) -> ServerConn {
+  match self.conns.get(server.id) {
+    Some(conn) => conn
+    None => {
+      let conn = ServerConn::new(self, server.id, server.name)
+      self.conns.set(server.id, conn)
+      conn
+    }
+  }
+}
+
+///|
+/// Forgets a stopped connection (called by ServerConn on last detach).
+fn Manager::drop_conn(self : Manager, server_id : String) -> Unit {
+  self.conns.remove(server_id)
 }
 
 ///|
@@ -44,19 +65,26 @@ pub fn Manager::start_rule(
   if self.rules.contains(rule.id) {
     return Err("rule is already running")
   }
-  ignore(server)
-  ignore(self.dial)
+  let conn = self.ensure_conn(server)
   self.rules.set(rule.id, { def: rule, state: Starting, })
+  conn.add_rule()
   self.emit_rule_event(rule, state=Starting)
   Ok(())
 }
 
 ///|
-/// Stops a rule and releases its bookkeeping. Listener teardown and
-/// shared-connection release land with the transport slices.
+/// Stops a rule, detaches it from the shared connection, and releases the
+/// connection when the last rule leaves. Listener teardown lands with the
+/// transport slices.
 pub fn Manager::stop_rule(self : Manager, id : String) -> Unit {
   match self.rules.remove_and_get(id) {
-    Some(entry) => self.emit_rule_event(entry.def, state=Stopped)
+    Some(entry) => {
+      match self.conns.get(entry.def.server_id) {
+        Some(conn) => conn.remove_rule()
+        None => ()
+      }
+      self.emit_rule_event(entry.def, state=Stopped)
+    }
     None => ()
   }
 }
@@ -157,17 +185,106 @@ test "rule registry lifecycle" {
   assert_eq(m.rule_state("r1"), None)
   // stopping an unknown rule is a no-op
   m.stop_rule("r1")
-  // exactly two lifecycle events were emitted, fully populated
-  assert_eq(events.length(), 2)
+  // three lifecycle events: rule starting, conn stopped (last rule gone),
+  // rule stopped
+  assert_eq(events.length(), 3)
   assert_eq(events[0].kind, Rule)
   assert_eq(events[0].server_id, "s1")
   assert_eq(events[0].rule_id, "r1")
   assert_eq(events[0].state, "starting")
   assert_eq(events[0].message, "")
-  assert_eq(events[1].kind, Rule)
-  assert_eq(events[1].server_id, "s1")
-  assert_eq(events[1].rule_id, "r1")
+  assert_eq(events[1].kind, Conn)
   assert_eq(events[1].state, "stopped")
+  assert_eq(events[2].kind, Rule)
+  assert_eq(events[2].server_id, "s1")
+  assert_eq(events[2].rule_id, "r1")
+  assert_eq(events[2].state, "stopped")
+}
+
+///|
+test "rules share one connection per server; last detach drops it" {
+  let events : Array[Event] = []
+  let m = Manager::new(FailingDialer::new(), fn(e) { events.push(e) })
+  let s1 : Server = {
+    id: "s1",
+    name: "bastion",
+    host: "10.0.0.1",
+    port: 22,
+    user: "root",
+    auth: Password,
+    key_path: "",
+  }
+  let s2 : Server = {
+    id: "s2",
+    name: "edge",
+    host: "10.0.0.2",
+    port: 22,
+    user: "root",
+    auth: Password,
+    key_path: "",
+  }
+  let rule_a : Rule = {
+    id: "ra",
+    server_id: "s1",
+    name: "a",
+    mode: Local,
+    local_host: "",
+    local_port: 10001,
+    remote_host: "a.internal",
+    remote_port: 80,
+    auto_start: false,
+  }
+  let rule_b : Rule = {
+    id: "rb",
+    server_id: "s1",
+    name: "b",
+    mode: Local,
+    local_host: "",
+    local_port: 10002,
+    remote_host: "b.internal",
+    remote_port: 80,
+    auto_start: false,
+  }
+  let rule_c : Rule = {
+    id: "rc",
+    server_id: "s2",
+    name: "c",
+    mode: Local,
+    local_host: "",
+    local_port: 10003,
+    remote_host: "c.internal",
+    remote_port: 80,
+    auto_start: false,
+  }
+  assert_eq(m.start_rule(s1, rule_a), Ok(()))
+  assert_eq(m.start_rule(s1, rule_b), Ok(()))
+  assert_eq(m.start_rule(s2, rule_c), Ok(()))
+  // two conns: s1 shared by ra+rb, s2 for rc
+  assert_eq(m.conns.size(), 2)
+  let c1 = m.ensure_conn(s1)
+  let c2 = m.ensure_conn(s2)
+  assert_eq(c1.refs, 2)
+  assert_eq(c2.refs, 1)
+  // stopping ra keeps the s1 conn alive for rb
+  m.stop_rule("ra")
+  assert_eq(m.conns.size(), 2)
+  assert_eq(c1.refs, 1)
+  // stopping rb stops and drops the s1 conn (last rule gone)
+  m.stop_rule("rb")
+  assert_eq(m.conns.size(), 1)
+  assert_eq(c1.state, Stopped)
+  // stopping rc stops and drops the s2 conn too
+  m.stop_rule("rc")
+  assert_eq(m.conns.size(), 0)
+  assert_eq(c2.state, Stopped)
+  // exactly one conn-stopped event per dropped conn
+  let mut conn_stops = 0
+  for e in events {
+    if e.kind == Conn && e.state == "stopped" {
+      conn_stops = conn_stops + 1
+    }
+  }
+  assert_eq(conn_stops, 2)
 }
 
 ///|

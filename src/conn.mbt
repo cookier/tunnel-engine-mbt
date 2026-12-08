@@ -40,6 +40,7 @@ pub struct ServerConn {
   mut state : ConnState
   mut last_error : String
   mut backoff_ms : Int32
+  mut refs : Int32
 }
 
 ///|
@@ -56,6 +57,25 @@ pub fn ServerConn::new(
     state: Idle,
     last_error: "",
     backoff_ms: MIN_BACKOFF_MS,
+    refs: 0,
+  }
+}
+
+///|
+/// Registers a rule on this connection (refcount).
+fn ServerConn::add_rule(self : ServerConn) -> Unit {
+  self.refs = self.refs + 1
+}
+
+///|
+/// Detaches a rule from this connection. When the last rule leaves, the
+/// connection stops and is removed from the manager's registry. Idempotent
+/// for an already-stopped conn (no duplicate Stopped event).
+fn ServerConn::remove_rule(self : ServerConn) -> Unit {
+  self.refs = self.refs - 1
+  if self.refs <= 0 && self.state != Stopped {
+    self.stop()
+    self.mgr.drop_conn(self.server_id)
   }
 }
 
