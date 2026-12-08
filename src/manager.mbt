@@ -1,13 +1,23 @@
 // Manager: owns running rules and the per-server shared connections.
-// Skeleton scope: wiring and rule validation. Listener setup, per-server
-// shared connections (keepalive / auto-reconnect) and forwarding loops are
-// layered on the transport traits later.
+// Orchestration is event-driven and single-threaded by design: the host
+// application drives the manager through method calls, and every state
+// change is reported through the emit callback. Sockets and concurrency
+// live behind the transport traits, not inside the manager.
 
 ///|
 /// Manager owns running rules and the per-server shared connections.
 pub struct Manager {
   dial : &Dialer
   emit : (Event) -> Unit
+  rules : Map[String, RuleEntry]
+}
+
+///|
+/// Bookkeeping for one started rule. Listener setup and connection
+/// attachment are layered on by later slices.
+pub struct RuleEntry {
+  def : Rule
+  state : RuleState
 }
 
 ///|
@@ -16,7 +26,8 @@ pub struct Manager {
 /// `dial` is the SSH dialer (inject a stub in tests); `emit` receives every
 /// engine event (pass a no-op to ignore).
 pub fn Manager::new(dial : &Dialer, emit : (Event) -> Unit) -> Manager {
-  { dial, emit, }
+  let rules : Map[String, RuleEntry] = Map([], capacity=16)
+  { dial, emit, rules, }
 }
 
 ///|
@@ -30,16 +41,71 @@ pub fn Manager::start_rule(
   if rule.id == "" || rule.server_id == "" {
     return Err("rule requires id and server_id")
   }
+  if self.rules.contains(rule.id) {
+    return Err("rule is already running")
+  }
   ignore(server)
   ignore(self.dial)
+  self.rules.set(rule.id, { def: rule, state: Starting, })
   (self.emit)({
-    kind: Log,
+    kind: Rule,
     server_id: rule.server_id,
     rule_id: rule.id,
     state: "starting",
     message: "",
   })
   Ok(())
+}
+
+///|
+/// Stops a rule and releases its bookkeeping. Listener teardown and
+/// shared-connection release land with the transport slices.
+pub fn Manager::stop_rule(self : Manager, id : String) -> Unit {
+  match self.rules.remove_and_get(id) {
+    Some(entry) =>
+      (self.emit)({
+        kind: Rule,
+        server_id: entry.def.server_id,
+        rule_id: id,
+        state: "stopped",
+        message: "",
+      })
+    None => ()
+  }
+}
+
+///|
+/// Stops every running rule.
+pub fn Manager::stop_all(self : Manager) -> Unit {
+  let ids = self.running_rules()
+  for id in ids {
+    self.stop_rule(id)
+  }
+}
+
+///|
+/// IDs of rules currently started.
+pub fn Manager::running_rules(self : Manager) -> Array[String] {
+  let ids : Array[String] = []
+  for id in self.rules.keys() {
+    ids.push(id)
+  }
+  ids
+}
+
+///|
+/// Reports whether the rule is started.
+pub fn Manager::is_rule_running(self : Manager, id : String) -> Bool {
+  self.rules.contains(id)
+}
+
+///|
+/// Current state of a started rule, or None when it is not running.
+pub fn Manager::rule_state(self : Manager, id : String) -> RuleState? {
+  match self.rules.get(id) {
+    Some(entry) => Some(entry.state)
+    None => None
+  }
 }
 
 ///|
@@ -66,4 +132,89 @@ test "start_rule rejects incomplete rules" {
     auto_start: false,
   }
   assert_eq(m.start_rule(server, bad), Err("rule requires id and server_id"))
+}
+
+///|
+test "rule registry lifecycle" {
+  let events : Array[Event] = []
+  let m = Manager::new(FailingDialer::new(), fn(e) { events.push(e) })
+  let server : Server = {
+    id: "s1",
+    name: "bastion",
+    host: "10.0.0.1",
+    port: 22,
+    user: "root",
+    auth: Password,
+    key_path: "",
+  }
+  let rule : Rule = {
+    id: "r1",
+    server_id: "s1",
+    name: "db",
+    mode: Local,
+    local_host: "127.0.0.1",
+    local_port: 15432,
+    remote_host: "db.internal",
+    remote_port: 5432,
+    auto_start: false,
+  }
+  assert_eq(m.start_rule(server, rule), Ok(()))
+  assert_eq(m.is_rule_running("r1"), true)
+  assert_eq(m.rule_state("r1"), Some(Starting))
+  assert_eq(m.running_rules(), ["r1"])
+  // duplicate start is rejected
+  assert_eq(m.start_rule(server, rule), Err("rule is already running"))
+  // stop emits an event and clears the registry
+  m.stop_rule("r1")
+  assert_eq(m.is_rule_running("r1"), false)
+  assert_eq(m.rule_state("r1"), None)
+  // stopping an unknown rule is a no-op
+  m.stop_rule("r1")
+  // exactly two lifecycle events were emitted
+  assert_eq(events.length(), 2)
+  assert_eq(events[0].kind, Rule)
+  assert_eq(events[0].state, "starting")
+  assert_eq(events[1].state, "stopped")
+}
+
+///|
+test "stop_all clears every rule" {
+  let m = Manager::new(FailingDialer::new(), fn(_event) {  })
+  let server : Server = {
+    id: "s1",
+    name: "bastion",
+    host: "10.0.0.1",
+    port: 22,
+    user: "root",
+    auth: Password,
+    key_path: "",
+  }
+  let rule_a : Rule = {
+    id: "ra",
+    server_id: "s1",
+    name: "a",
+    mode: Local,
+    local_host: "",
+    local_port: 10001,
+    remote_host: "a.internal",
+    remote_port: 80,
+    auto_start: false,
+  }
+  let rule_b : Rule = {
+    id: "rb",
+    server_id: "s1",
+    name: "b",
+    mode: Dynamic,
+    local_host: "",
+    local_port: 1080,
+    remote_host: "",
+    remote_port: 0,
+    auto_start: false,
+  }
+  assert_eq(m.start_rule(server, rule_a), Ok(()))
+  assert_eq(m.start_rule(server, rule_b), Ok(()))
+  m.stop_all()
+  assert_eq(m.running_rules().length(), 0)
+  assert_eq(m.is_rule_running("ra"), false)
+  assert_eq(m.is_rule_running("rb"), false)
 }
