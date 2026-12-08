@@ -66,6 +66,18 @@ pub enum ConnState {
 }
 
 ///|
+/// Wire-format name used in the `state` field of Conn events.
+pub fn ConnState::slug(self : ConnState) -> String {
+  match self {
+    ConnState::Idle => "idle"
+    ConnState::Connecting => "connecting"
+    ConnState::Connected => "connected"
+    ConnState::Reconnecting => "reconnecting"
+    ConnState::Stopped => "stopped"
+  }
+}
+
+///|
 /// Lifecycle state of a single forwarding rule.
 #derive(Eq, Debug)
 pub enum RuleState {
@@ -73,6 +85,17 @@ pub enum RuleState {
   Starting
   Running
   Failed
+}
+
+///|
+/// Wire-format name used in the `state` field of Rule events.
+pub fn RuleState::slug(self : RuleState) -> String {
+  match self {
+    RuleState::Starting => "starting"
+    RuleState::Running => "running"
+    RuleState::Stopped => "stopped"
+    RuleState::Failed => "failed"
+  }
 }
 
 ///|
@@ -86,6 +109,16 @@ pub enum EventKind {
 ///|
 /// The engine's only outbound notification channel. The host application
 /// subscribes by passing an emit callback to `Manager::new`.
+///
+/// Field policy:
+/// - `kind` — Conn: shared-connection lifecycle; Rule: forwarding-rule
+///   lifecycle; Log: human-readable operational message.
+/// - `state` — wire-format slug (`ConnState::slug` / `RuleState::slug`),
+///   "" for Log events.
+/// - `message` — human-readable detail, "" when there is nothing to add.
+///
+/// Events carry no timestamp: they are delivered synchronously inside the
+/// emit callback, so the host can stamp arrival time losslessly.
 #derive(Eq, Debug)
 pub(all) struct Event {
   kind : EventKind
@@ -119,4 +152,17 @@ test "server and rule literals" {
   }
   assert_eq(rule.mode, Local)
   assert_eq(rule.server_id, "s1")
+}
+
+///|
+test "state slugs" {
+  assert_eq(RuleState::slug(RuleState::Starting), "starting")
+  assert_eq(RuleState::slug(RuleState::Running), "running")
+  assert_eq(RuleState::slug(RuleState::Stopped), "stopped")
+  assert_eq(RuleState::slug(RuleState::Failed), "failed")
+  assert_eq(ConnState::slug(ConnState::Idle), "idle")
+  assert_eq(ConnState::slug(ConnState::Connecting), "connecting")
+  assert_eq(ConnState::slug(ConnState::Connected), "connected")
+  assert_eq(ConnState::slug(ConnState::Reconnecting), "reconnecting")
+  assert_eq(ConnState::slug(ConnState::Stopped), "stopped")
 }

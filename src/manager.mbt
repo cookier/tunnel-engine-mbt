@@ -47,13 +47,7 @@ pub fn Manager::start_rule(
   ignore(server)
   ignore(self.dial)
   self.rules.set(rule.id, { def: rule, state: Starting, })
-  (self.emit)({
-    kind: Rule,
-    server_id: rule.server_id,
-    rule_id: rule.id,
-    state: "starting",
-    message: "",
-  })
+  self.emit_rule_event(rule, state=Starting)
   Ok(())
 }
 
@@ -62,14 +56,7 @@ pub fn Manager::start_rule(
 /// shared-connection release land with the transport slices.
 pub fn Manager::stop_rule(self : Manager, id : String) -> Unit {
   match self.rules.remove_and_get(id) {
-    Some(entry) =>
-      (self.emit)({
-        kind: Rule,
-        server_id: entry.def.server_id,
-        rule_id: id,
-        state: "stopped",
-        message: "",
-      })
+    Some(entry) => self.emit_rule_event(entry.def, state=Stopped)
     None => ()
   }
 }
@@ -170,10 +157,16 @@ test "rule registry lifecycle" {
   assert_eq(m.rule_state("r1"), None)
   // stopping an unknown rule is a no-op
   m.stop_rule("r1")
-  // exactly two lifecycle events were emitted
+  // exactly two lifecycle events were emitted, fully populated
   assert_eq(events.length(), 2)
   assert_eq(events[0].kind, Rule)
+  assert_eq(events[0].server_id, "s1")
+  assert_eq(events[0].rule_id, "r1")
   assert_eq(events[0].state, "starting")
+  assert_eq(events[0].message, "")
+  assert_eq(events[1].kind, Rule)
+  assert_eq(events[1].server_id, "s1")
+  assert_eq(events[1].rule_id, "r1")
   assert_eq(events[1].state, "stopped")
 }
 
