@@ -19,3 +19,26 @@ fn Manager::emit_rule_event(
     message,
   })
 }
+
+///|
+/// Emits a Conn lifecycle event for the per-server shared connection.
+fn Manager::emit_conn_event(
+  self : Manager,
+  server_id~ : String,
+  state~ : ConnState,
+  message~ : String = "",
+) -> Unit {
+  (self.emit)({
+    kind: Conn,
+    server_id,
+    rule_id: "",
+    state: state.slug(),
+    message,
+  })
+}
+
+///|
+/// Emits a human-readable operational message (Log event).
+fn Manager::log(self : Manager, message : String) -> Unit {
+  (self.emit)({ kind: Log, server_id: "", rule_id: "", state: "", message, })
+}
