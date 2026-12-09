@@ -9,6 +9,9 @@ pub enum AuthMethod {
 }
 
 ///|
+const DEFAULT_SSH_PORT : Int32 = 22
+
+///|
 /// One SSH server (e.g. a bastion host).
 ///
 /// Secrets (password / key passphrase) are intentionally not part of this
@@ -23,6 +26,13 @@ pub(all) struct Server {
   user : String
   auth : AuthMethod
   key_path : String
+}
+
+///|
+/// "host:port" to dial; an unset port (0) means the default SSH port.
+pub fn Server::host_port(self : Server) -> String {
+  let port = if self.port == 0 { DEFAULT_SSH_PORT } else { self.port }
+  self.host + ":" + port.to_string()
 }
 
 ///|
@@ -52,6 +62,22 @@ pub(all) struct Rule {
   remote_host : String
   remote_port : Int32
   auto_start : Bool
+}
+
+///|
+/// "host:port" to listen on locally (-L / -D). An empty host means
+/// 127.0.0.1; port 0 asks the OS for a free port.
+pub fn Rule::local_bind_addr(self : Rule) -> String {
+  let host = if self.local_host == "" { "127.0.0.1" } else { self.local_host }
+  host + ":" + self.local_port.to_string()
+}
+
+///|
+/// "host:port" bound on the server side (-R listen address). An empty host
+/// means 127.0.0.1 on the server; port 0 lets the server assign one.
+pub fn Rule::remote_addr(self : Rule) -> String {
+  let host = if self.remote_host == "" { "127.0.0.1" } else { self.remote_host }
+  host + ":" + self.remote_port.to_string()
 }
 
 ///|
@@ -165,4 +191,54 @@ test "state slugs" {
   assert_eq(ConnState::slug(ConnState::Connected), "connected")
   assert_eq(ConnState::slug(ConnState::Reconnecting), "reconnecting")
   assert_eq(ConnState::slug(ConnState::Stopped), "stopped")
+}
+
+///|
+test "address helpers" {
+  let unset : Server = {
+    id: "s",
+    name: "",
+    host: "10.0.0.1",
+    port: 0,
+    user: "",
+    auth: Password,
+    key_path: "",
+  }
+  assert_eq(unset.host_port(), "10.0.0.1:22")
+  let custom : Server = {
+    id: "s",
+    name: "",
+    host: "10.0.0.1",
+    port: 2222,
+    user: "",
+    auth: Password,
+    key_path: "",
+  }
+  assert_eq(custom.host_port(), "10.0.0.1:2222")
+  let rule : Rule = {
+    id: "r",
+    server_id: "s",
+    name: "",
+    mode: Local,
+    local_host: "",
+    local_port: 15432,
+    remote_host: "",
+    remote_port: 5432,
+    auto_start: false,
+  }
+  assert_eq(rule.local_bind_addr(), "127.0.0.1:15432")
+  assert_eq(rule.remote_addr(), "127.0.0.1:5432")
+  let bound : Rule = {
+    id: "r",
+    server_id: "s",
+    name: "",
+    mode: Local,
+    local_host: "192.168.1.10",
+    local_port: 8080,
+    remote_host: "db.internal",
+    remote_port: 5432,
+    auto_start: false,
+  }
+  assert_eq(bound.local_bind_addr(), "192.168.1.10:8080")
+  assert_eq(bound.remote_addr(), "db.internal:5432")
 }

@@ -59,8 +59,24 @@ pub fn Manager::start_rule(
   server : Server,
   rule : Rule,
 ) -> Result[Unit, String] {
+  if server.id == "" {
+    return Err("server requires id")
+  }
   if rule.id == "" || rule.server_id == "" {
     return Err("rule requires id and server_id")
+  }
+  if rule.server_id != server.id {
+    return Err("rule server_id must match the server id")
+  }
+  match rule.mode {
+    Local | Dynamic =>
+      if rule.local_port < 0 || rule.local_port > 65535 {
+        return Err("rule local_port must be between 0 and 65535")
+      }
+    Remote =>
+      if rule.remote_port < 0 || rule.remote_port > 65535 {
+        return Err("rule remote_port must be between 0 and 65535")
+      }
   }
   if self.rules.contains(rule.id) {
     return Err("rule is already running")
@@ -147,6 +163,66 @@ test "start_rule rejects incomplete rules" {
     auto_start: false,
   }
   assert_eq(m.start_rule(server, bad), Err("rule requires id and server_id"))
+}
+
+///|
+test "start_rule validates server id, server_id match and ports" {
+  let m = Manager::new(FailingDialer::new(), fn(_event) {  })
+  let server : Server = {
+    id: "s1",
+    name: "bastion",
+    host: "10.0.0.1",
+    port: 22,
+    user: "root",
+    auth: Password,
+    key_path: "",
+  }
+  let anonymous : Server = {
+    id: "",
+    name: "ghost",
+    host: "10.0.0.9",
+    port: 22,
+    user: "root",
+    auth: Password,
+    key_path: "",
+  }
+  let rule : Rule = {
+    id: "r1",
+    server_id: "s1",
+    name: "",
+    mode: Local,
+    local_host: "",
+    local_port: 15432,
+    remote_host: "db.internal",
+    remote_port: 5432,
+    auto_start: false,
+  }
+  assert_eq(m.start_rule(anonymous, rule), Err("server requires id"))
+  let mismatched : Rule = { ..rule, server_id: "other", }
+  assert_eq(
+    m.start_rule(server, mismatched),
+    Err("rule server_id must match the server id"),
+  )
+  let bad_local : Rule = { ..rule, local_port: -1, }
+  assert_eq(
+    m.start_rule(server, bad_local),
+    Err("rule local_port must be between 0 and 65535"),
+  )
+  let bad_local2 : Rule = { ..rule, local_port: 65536, }
+  assert_eq(
+    m.start_rule(server, bad_local2),
+    Err("rule local_port must be between 0 and 65535"),
+  )
+  let remote_rule : Rule = { ..rule, mode: Remote, }
+  let bad_remote : Rule = { ..remote_rule, remote_port: -5, }
+  assert_eq(
+    m.start_rule(server, bad_remote),
+    Err("rule remote_port must be between 0 and 65535"),
+  )
+  // port 0 stays legal everywhere: it means auto-assign
+  let auto : Rule = { ..rule, local_port: 0, }
+  assert_eq(m.start_rule(server, auto), Ok(()))
+  m.stop_rule("r1")
 }
 
 ///|
