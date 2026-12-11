@@ -364,6 +364,61 @@ test "rules share one connection per server; last detach drops it" {
 }
 
 ///|
+test "event stream ordering across rules and conns" {
+  let wire : Array[String] = []
+  let m = Manager::new(FailingDialer::new(), fn(e) {
+    let kind = match e.kind {
+      Conn => "conn"
+      Rule => "rule"
+      Log => "log"
+    }
+    wire.push(kind + ":" + e.state + ":" + e.rule_id)
+  })
+  let server : Server = {
+    id: "s1",
+    name: "bastion",
+    host: "10.0.0.1",
+    port: 22,
+    user: "root",
+    auth: Password,
+    key_path: "",
+  }
+  let server2 : Server = {
+    id: "s2",
+    name: "edge",
+    host: "10.0.0.2",
+    port: 22,
+    user: "root",
+    auth: Password,
+    key_path: "",
+  }
+  let base : Rule = {
+    id: "ra",
+    server_id: "s1",
+    name: "",
+    mode: Local,
+    local_host: "",
+    local_port: 10001,
+    remote_host: "a.internal",
+    remote_port: 80,
+    auto_start: false,
+  }
+  let rule_b : Rule = { ..base, id: "rb", local_port: 10002, }
+  let rule_c : Rule = { ..base, id: "rc", server_id: "s2", local_port: 10003, }
+  assert_eq(m.start_rule(server, base), Ok(()))
+  assert_eq(m.start_rule(server, rule_b), Ok(()))
+  assert_eq(m.start_rule(server2, rule_c), Ok(()))
+  // stop in a known order: the exact event sequence is deterministic
+  m.stop_rule("ra")
+  m.stop_rule("rb")
+  m.stop_rule("rc")
+  assert_eq(wire, [
+    "rule:starting:ra", "rule:starting:rb", "rule:starting:rc", "rule:stopped:ra",
+    "conn:stopped:", "rule:stopped:rb", "conn:stopped:", "rule:stopped:rc",
+  ])
+}
+
+///|
 test "stop_all clears every rule" {
   let m = Manager::new(FailingDialer::new(), fn(_event) {  })
   let server : Server = {
